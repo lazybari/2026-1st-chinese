@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <!-- ▼ GitHub에 올릴 때: content="" 따옴표 안에 Apps Script 웹 앱 주소(끝이 /exec)를 붙여 넣으세요 ▼ -->
-<meta name="app-api" content="">
-<title>중국어 단어·문장 교실</title>
+<meta name="app-api" content="https://script.google.com/macros/s/AKfycbxf7g1qF-OzyC5EBt_WPkrm34pMupOPnv3TB4Nhw1fqpiQ1kKin9iE1TvKjc0gCUYc_/exec">
+<title>샨샨라오스의 중국어 교실</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <script src="https://cdn.jsdelivr.net/npm/pinyin-pro@3.29.4/dist/index.js" async></script>
@@ -678,7 +678,7 @@ function setWho(){
   $('#top').hidden = !S.me;
   if (!S.me) return;
   $('#who').innerHTML = `<b>${esc(S.me.sid)} ${esc(S.me.name)}</b>`;
-  $('#appTitle').textContent = S.title || '중국어 단어·문장 교실';
+  $('#appTitle').textContent = S.title || '샨샨라오스의 중국어 교실';
   document.title = S.title || '중국어 교실';
 }
 $('#brand').addEventListener('click', () => { if (S.me) home(); });
@@ -694,7 +694,7 @@ function loginView(msg){
   const saved = LS.get('cw-me') || {};
   show(`<div class="paper login">
     <div class="seal">中</div>
-    <h2>${esc((window.CFG && CFG.title) || '중국어 단어·문장 교실')}</h2>
+    <h2>${esc((window.CFG && CFG.title) || '샨샨라오스의 중국어 교실')}</h2>
     <p class="muted" style="margin:0">학번과 이름을 입력하고 시작해요</p>
     <form id="lf" autocomplete="off">
       <div class="field"><label for="sid">학번</label><input id="sid" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="예: 10115" value="${esc(saved.sid || '')}"></div>
