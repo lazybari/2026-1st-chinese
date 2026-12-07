@@ -5,7 +5,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <!-- ▼ GitHub에 올릴 때: content="" 따옴표 안에 Apps Script 웹 앱 주소(끝이 /exec)를 붙여 넣으세요 ▼ -->
-<meta name="app-api" content="https://script.google.com/macros/s/AKfycbxf7g1qF-OzyC5EBt_WPkrm34pMupOPnv3TB4Nhw1fqpiQ1kKin9iE1TvKjc0gCUYc_/exec">
+<meta name="app-api" content="">
 <title>중국어 단어·문장 교실</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1363,7 +1363,9 @@ const REC = {
     } catch(e){}
   },
   async init(){
-    if (this.mode === 'mic' && this.stream && this.stream.getTracks().some(t => t.readyState === 'live')) return 'mic';
+    /* 아이패드는 소리 재생·화면 전환 뒤 마이크가 '살아 있지만 음소거'가 되기도 함 → 그때는 새로 켬 */
+    if (this.mode === 'mic' && this.stream && this.stream.getAudioTracks().some(t => t.readyState === 'live' && !t.muted && t.enabled)) return 'mic';
+    this.dispose();
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) throw new Error('no api');
       this.stream = await navigator.mediaDevices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true } });
@@ -1398,6 +1400,13 @@ const REC = {
     try { mr = type ? new MediaRecorder(this.stream, { mimeType:type }) : new MediaRecorder(this.stream); }
     catch(e){ mr = new MediaRecorder(this.stream); }
     const chunks = [], frames = [];
+    let cut = false;
+    const tr = this.stream.getAudioTracks()[0];
+    const onCut = () => { cut = true; };
+    /* 잠깐 음소거됐다 바로 돌아오는 경우는 무시, 0.8초 넘게 계속되면 끊긴 것으로 */
+    const onMute = () => setTimeout(() => { if (tr && (tr.muted || tr.readyState !== 'live')) cut = true; }, 800);
+    if (tr){ tr.addEventListener('ended', onCut); tr.addEventListener('mute', onMute); }
+    mr.onerror = onCut;
     mr.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
     const stopped = new Promise(res => { mr.onstop = res; });
     mr.start(250);
@@ -1416,7 +1425,7 @@ const REC = {
         const el = now - t0;
         if (fbuf && lvl > 0.02) frames.push({ t: el, f0: f0Of(fbuf, sr) });
         if (o.onLevel) o.onLevel(Math.min(1, lvl * 7), Math.min(1, el / o.maxMs), voiced >= o.minVoice);
-        if (this.stopReq || el >= o.maxMs || (voiced >= o.minVoice && now - lastVoice > 1300)) return res();
+        if (cut || this.stopReq || el >= o.maxMs || (voiced >= o.minVoice && now - lastVoice > 1300)) return res();
         setTimeout(tick, 40);
       };
       tick();
@@ -1425,10 +1434,11 @@ const REC = {
     try { mr.stop(); } catch(e){}
     await Promise.race([stopped, new Promise(r => setTimeout(r, 2000))]);
     try { src && src.disconnect(); } catch(e){}
+    if (tr){ tr.removeEventListener('ended', onCut); tr.removeEventListener('mute', onMute); }
     const blob = new Blob(chunks, { type:(mr.mimeType || type || 'audio/webm') });
     const meterOk = an && peak > 0;   /* 소리 크기를 잴 수 없는 기기면 녹음 길이로만 판단 */
     const ok = meterOk ? voiced >= o.minVoice : (elapsed > 1500 && blob.size > 1500);
-    return { ok, blob, mime: blob.type, frames: frames.filter(f => f.f0 > 0) };
+    return { ok, blob, mime: blob.type, frames: frames.filter(f => f.f0 > 0), cut, voiced };
   }
 };
 /* 저장하지 못한 문장 점수 보관함 (학생별, 이 기기에만) */
@@ -1617,35 +1627,65 @@ function scoreSentence(s, texts, frames){
 
 /* ---------- 브라우저 음성 인식 (중국어) ---------- */
 const SRC = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+/* 화면을 떠났다 오면(앱 전환·잠금) 마이크가 끊기므로 다음 녹음 때 새로 켜도록 */
+document.addEventListener('visibilitychange', () => { if (document.hidden){ try { REC.dispose(); } catch(e){} if (LAST_SR){ try { LAST_SR.abort(); } catch(e){} } } });
+let LAST_SR = null;
 function listen(){
-  const r = new SRC();
-  r.lang = 'zh-CN'; r.interimResults = true; r.continuous = true; r.maxAlternatives = 5;
-  let finals = [], interim = '', err = null, ended = false, lastChange = 0;
-  r.onresult = e => {
-    finals = []; interim = ''; lastChange = performance.now();
-    for (let i = 0; i < e.results.length; i++){
-      const res = e.results[i], alts = [];
-      for (let k = 0; k < res.length; k++) alts.push(res[k].transcript);
-      if (res.isFinal) finals.push(alts); else interim += res[0].transcript;
-    }
+  /* 인식기가 말 도중에 혼자 꺼지면(아이패드에서 자주) 녹음이 끝날 때까지 새로 켜서 이어 붙임 */
+  let done = false, ended = false, r = null, starts = 0;
+  let past = [], cur = [], interim = '', err = null, noSpeech = false, lastChange = 0, gotAny = false;
+  let endRes; const endP = new Promise(res => { endRes = res; });
+  const finish = () => { if (!ended){ ended = true; endRes(); } };
+  const keep = () => { past = past.concat(cur); if (interim) past.push([interim]); cur = []; interim = ''; };
+  const open = () => {
+    const x = new SRC(); r = x; LAST_SR = x; starts++;
+    x.lang = 'zh-CN'; x.interimResults = true; x.continuous = true; x.maxAlternatives = 5;
+    x.onresult = e => {
+      if (r !== x) return;
+      cur = []; interim = ''; lastChange = performance.now(); gotAny = true;
+      for (let i = 0; i < e.results.length; i++){
+        const res = e.results[i], alts = [];
+        for (let k = 0; k < res.length; k++) alts.push(res[k].transcript);
+        if (res.isFinal) cur.push(alts); else interim += res[0].transcript;
+      }
+    };
+    x.onerror = e => { if (e.error === 'no-speech') noSpeech = true; else if (e.error !== 'aborted') err = e.error; };
+    x.onend = () => {
+      if (r !== x) return;
+      keep();
+      if (!done && starts < 6 && !(err && TECH_ERR.indexOf(err) >= 0)){
+        setTimeout(() => { if (done){ finish(); return; } try { open(); } catch(e){ finish(); } }, 120);
+        return;
+      }
+      finish();
+    };
+    x.start();
   };
-  r.onerror = e => { if (e.error !== 'aborted' && e.error !== 'no-speech') err = e.error; };
-  const endP = new Promise(res => { r.onend = () => { ended = true; res(); }; });
-  try { r.start(); } catch(e){ err = 'start'; ended = true; }
+  /* 앞 문장의 인식기가 아직 살아 있으면 새 인식기가 아무것도 못 들음 → 먼저 끔 */
+  if (LAST_SR){ try { LAST_SR.abort(); } catch(e){} LAST_SR = null; }
+  try { open(); } catch(e){ err = 'start'; finish(); }
+  const all = () => past.concat(cur);
   const texts = () => {
-    const out = [];
-    if (finals.length === 1) finals[0].forEach(t => out.push(t));
-    else if (finals.length) out.push(finals.map(a => a[0]).join(''));
-    if (interim) out.push(finals.map(a => a[0]).join('') + interim);
+    const F = all(), out = [];
+    if (F.length === 1) F[0].forEach(t => out.push(t));
+    else if (F.length) out.push(F.map(a => a[0]).join(''));
+    if (interim) out.push(F.map(a => a[0]).join('') + interim);
     return out.filter(t => Array.from(t).some(isHan));
   };
   return {
-    stop(){ try { r.stop(); } catch(e){} },
-    abort(){ try { r.abort(); } catch(e){} },
-    heardSome: () => !!(finals.length || interim),
+    stop(){ done = true; try { r && r.stop(); } catch(e){} },
+    abort(){ done = true; try { r && r.abort(); } catch(e){} finish(); },
+    heardSome: () => gotAny,
     idleFor: () => lastChange ? performance.now() - lastChange : 0,
     isEnded: () => ended,
-    async result(){ await Promise.race([endP, new Promise(x => setTimeout(x, 3500))]); return { err, texts: texts() }; }
+    async result(){
+      done = true;
+      await Promise.race([endP, new Promise(x => setTimeout(x, 3500))]);
+      if (!ended){ keep(); try { r && r.abort(); } catch(e){} finish(); }
+      if (LAST_SR === r) LAST_SR = null;
+      return { err, noSpeech, texts: texts(), starts };
+    }
   };
 }
 const TECH_ERR = ['not-allowed', 'service-not-allowed', 'audio-capture', 'network', 'start', 'language-not-supported'];
@@ -1654,7 +1694,7 @@ function sentLearn(){
   const list = D().sentences;
   if (!list.length){ show(`${backBar()}<div class="paper">이 단원에 문장이 아직 없어요. 선생님께 말씀해 주세요.</div>`); bindBack(); return; }
   const mine = {}, local = {};
-  let busyRec = false, techFails = 0, recOnly = false, view = 'list', cur = 0;
+  let busyRec = false, techFails = 0, recOnly = false, deafFails = 0, view = 'list', cur = 0;
   const fin = () => { REC.stop(); REC.dispose(); Object.values(mine).forEach(m => { try { URL.revokeObjectURL(m.url); } catch(e){} }); };
   /* 화면 틀은 한 번만: 목록 ↔ 문장을 오가도 마이크를 다시 켜지 않도록 */
   show(`<div id="sTop" style="display:flex;flex-direction:column;gap:12px"></div><div id="slot" style="display:flex;flex-direction:column;gap:14px"></div>`);
@@ -1827,7 +1867,9 @@ function sentLearn(){
   }
   async function record(k){
     if (busyRec) return;
-    busyRec = true; stopSpeak();
+    busyRec = true;
+    const wasSpeaking = (() => { try { return speechSynthesis.speaking; } catch(e){ return false; } })();
+    stopSpeak();
     REC.prime();   /* 누른 순간에 오디오 깨우기 (아이패드) */
     const s = list[k], n = Array.from(s.zh).filter(isHan).length || 4;
     const minVoice = Math.min(1800, Math.max(500, n * 120)), maxMs = Math.min(16000, Math.max(5000, n * 700 + 3000));
@@ -1835,6 +1877,7 @@ function sentLearn(){
     const rp = $('#rp');
     rp.innerHTML = '<div class="rec-panel"><span>🎤 마이크를 준비하는 중… 허용 창이 뜨면 [허용]을 눌러요</span></div>';
     const mode = recOnly ? 'none' : await REC.init();
+    if (wasSpeaking) await new Promise(r => setTimeout(r, 350));   /* 읽어 주던 소리가 마이크를 놓을 시간 */
     let rec = null, res = { err:null, texts:[] };
     const L = SRC ? listen() : null;
     rp.innerHTML = `<div class="rec-panel"><span class="rec-dot"></span><b>말해 보세요!</b>
@@ -1867,19 +1910,39 @@ function sentLearn(){
       if (mine[k]) try { URL.revokeObjectURL(mine[k].url); } catch(e){}
       mine[k] = { url: URL.createObjectURL(rec.blob) };
     }
+    const code = res.err || (rec && rec.cut ? 'mic-cut' : '') || (res.noSpeech ? 'no-speech' : '');
+    const tip = m => `<div class="fb no" style="justify-content:center;flex-direction:column;gap:4px"><div>${m}${techFails >= 2 ? '<br>계속 안 되면 아래 [건너뛰기]를 눌러요.' : ''}</div>${code ? `<div style="font-size:12px;opacity:.6">(${esc(code)})</div>` : ''}</div>`;
+    /* 녹음이 중간에 끊김 (다른 소리·화면 전환 등): 마이크를 새로 켜서 다시 */
+    if (rec && rec.cut && !res.texts.length){
+      techFails++; REC.dispose(); upload(k, rec); renderDetail(k);
+      $('#rp').innerHTML = tip('녹음이 중간에 끊겼어요. 마이크를 다시 켤게요. 한 번 더 눌러 주세요.');
+      return;
+    }
+    /* 목소리는 녹음됐는데 인식기가 아무것도 못 들음 = 학생 잘못이 아니라 기기 문제 → 0점 처리하지 않음 */
+    if (SRC && !res.texts.length && !(res.err && TECH_ERR.indexOf(res.err) >= 0) && ((rec && rec.ok) || (mode !== 'mic' && res.noSpeech === false && L && L.heardSome()))){
+      techFails++; deafFails++;
+      upload(k, rec);
+      /* 두 번 연속이면: 녹음기와 인식기가 마이크를 서로 차지하는 기기 → 다음부터 인식기만 사용 */
+      if (deafFails >= 2 && mode === 'mic'){ recOnly = true; REC.dispose(); }
+      renderDetail(k);
+      $('#rp').innerHTML = tip(recOnly && deafFails === 2 ? '이 기기에서는 녹음과 발음 인식을 함께 하기 어려워요. 이제부터 발음 인식만 할게요. 다시 눌러 주세요.' : '목소리는 녹음됐는데 발음 인식이 되지 않았어요. 다시 한 번 눌러 주세요.');
+      return;
+    }
     /* 기기·연결 문제: 평가하지 않음 */
     if (!SRC || (res.err && TECH_ERR.indexOf(res.err) >= 0 && !res.texts.length) || (mode !== 'mic' && !L)){
       techFails++;
       if (res.err === 'audio-capture' && mode === 'mic'){ recOnly = true; REC.dispose(); }
       upload(k, rec);
       renderDetail(k);
-      $('#rp').innerHTML = `<div class="fb no" style="justify-content:center">${!SRC ? '이 브라우저는 발음 평가를 할 수 없어요. 사파리나 크롬으로 열어 주세요.'
-        : res.err === 'not-allowed' || res.err === 'service-not-allowed' ? '마이크·음성 인식을 허용해 주세요. 주소창의 설정에서 허용한 뒤 다시 눌러요.'
-        : res.err === 'network' ? '음성 인식 서버에 연결하지 못했어요. 인터넷을 확인하고 다시 눌러요.'
-        : '발음 평가가 잘 되지 않았어요. 한 번 더 눌러 주세요.'}${techFails >= 2 ? '<br>계속 안 되면 아래 [건너뛰기]를 눌러요.' : ''}</div>`;
+      $('#rp').innerHTML = tip(!SRC ? '이 브라우저는 발음 평가를 할 수 없어요. 사파리나 크롬으로 열어 주세요.'
+        : res.err === 'service-not-allowed' ? (IS_IOS ? '아이패드의 [받아쓰기]가 꺼져 있어요. 설정 → 일반 → 키보드 → 받아쓰기를 켠 뒤 다시 눌러요.' : '이 기기에서 음성 인식을 쓸 수 없어요. 선생님께 말씀해 주세요.')
+        : res.err === 'not-allowed' ? (IS_IOS ? '마이크·음성 인식이 막혀 있어요. 주소창 왼쪽 [가가] → 웹사이트 설정 → 마이크 [허용] 후 새로고침해요.' : '마이크·음성 인식을 허용해 주세요. 주소창의 자물쇠(설정)에서 허용한 뒤 다시 눌러요.')
+        : res.err === 'network' ? '음성 인식 서버에 연결하지 못했어요. 와이파이를 확인하고 다시 눌러요.'
+        : res.err === 'audio-capture' ? '마이크를 쓸 수 없어요. 다른 앱이나 탭이 마이크를 쓰고 있으면 닫고 다시 눌러요.'
+        : '발음 평가가 잘 되지 않았어요. 한 번 더 눌러 주세요.');
       return;
     }
-    techFails = 0;
+    techFails = 0; deafFails = 0;
     if (!res.texts.length && rec && !rec.ok){
       renderDetail(k);
       $('#rp').innerHTML = '<div class="fb no" style="justify-content:center">목소리가 잘 들리지 않았어요. 조금 더 크게, 문장을 끝까지 읽어 주세요.</div>';
